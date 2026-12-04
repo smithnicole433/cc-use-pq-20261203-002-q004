@@ -3,6 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { LABELS, MAX_PAYLOAD_BYTES, MEDIA_TYPES, packet, ZERO } from '../wire/envelope.js';
 import { canonical, demand, instant, label, member, sha, shape } from '../wire/value.js';
 import { verifyReceipt } from '../ledger/receipt.js';
+import {
+  abortEnvelope, bundleSummary, chainAnchor, ensureBundleTables, listBundleIds, nextSequence,
+  observeBundleDisposition, observePiece, pieceEnvelope, stageBundle
+} from './bundles.js';
 
 const schema = `
 CREATE TABLE IF NOT EXISTS identity (
@@ -53,6 +57,7 @@ function openFile(file, identity) {
   try {
     db.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE');
     db.exec(schema);
+    ensureBundleTables(db);
     db.prepare('INSERT OR IGNORE INTO identity(id,binding) VALUES(1,?)').run(identity.binding);
     const stored = db.prepare('SELECT binding FROM identity WHERE id=1').get();
     demand(stored.binding === identity.binding, 'sender_binding', '发送簿绑定身份已变更', 409);
@@ -132,12 +137,13 @@ export function openSender(file, settings, privateKey, receiptSeal, now = () => 
           demand(current.request_digest === requested, 'packet_id_used', '材料编号已绑定另一份正文或声明', 409);
           return summary(current);
         }
-        const last = db.prepare('SELECT seq,digest FROM outgoing WHERE stream=? ORDER BY seq DESC LIMIT 1').get(route);
+        const seq = nextSequence(db, route);
+        const priorDigest = chainAnchor(db, route, seq);
         const sentAt = now();
         instant(sentAt, '签发时间');
         const claims = {
           version: 1, from: identity.source, to: identity.destination, stream: route,
-          id, seq: (last?.seq ?? 0) + 1, prior: last?.digest ?? ZERO, sentAt,
+          id, seq, prior: priorDigest, sentAt,
           keyId: identity.keyId, mediaType, handling, payloadDigest
         };
         const signed = Buffer.from(canonical(claims));
@@ -181,6 +187,34 @@ export function openSender(file, settings, privateKey, receiptSeal, now = () => 
           .run(JSON.stringify(proof), proof.index, next, row.stream, row.id);
         return summary(lookup(stream, id));
       });
+    },
+    stageBundle(stream, info, content, pieceBytes = MAX_PAYLOAD_BYTES) {
+      const route = scope(stream);
+      return within(() => stageBundle(db, identity, now, scope, route, info, content, pieceBytes));
+    },
+    piece(stream, id, piece) {
+      const route = scope(stream);
+      return within(() => pieceEnvelope(db, route, label(id, '材料编号'), piece));
+    },
+    abort(stream, id) {
+      const route = scope(stream);
+      return within(() => abortEnvelope(db, identity, route, label(id, '材料编号')));
+    },
+    observePiece(stream, id, piece, proof) {
+      const route = scope(stream);
+      return within(() => observePiece(db, receiptSeal, route, label(id, '材料编号'), piece, proof));
+    },
+    observeBundle(stream, id, proof) {
+      const route = scope(stream);
+      return within(() => observeBundleDisposition(db, identity, receiptSeal, route, label(id, '材料编号'), proof));
+    },
+    bundle(stream, id) {
+      const route = scope(stream);
+      return within(() => bundleSummary(db, route, label(id, '材料编号')));
+    },
+    bundles(stream) {
+      const route = scope(stream);
+      return within(() => listBundleIds(db, route).map(id => bundleSummary(db, route, id)));
     },
     close() {
       db.close();

@@ -2,9 +2,11 @@ import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { connect } from '../ledger/database.js';
 import { listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
-import { createSeal, verifyReceipt } from '../ledger/receipt.js';
+import { createSeal, verifyFragmentReceipt, verifyReceipt } from '../ledger/receipt.js';
+import { describeBundle } from '../ledger/bundles.js';
+import { getId, listRejections } from '../ledger/state.js';
 import { buildTrust } from '../trust/registry.js';
-import { demand, parseJson, safeNum, shape, text } from '../wire/value.js';
+import { demand, hashText, label, parseJson, safeNum, shape, text } from '../wire/value.js';
 import { readReceipt, receive, reviewHeld } from './ingress.js';
 
 function readLocal(path, max) {
@@ -61,6 +63,28 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     },
     receipt(pin, streamId, id) {
       return readReceipt(db, trust, pin, streamId, id);
+    },
+    bundleStatus(pin, streamId, id) {
+      const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
+      const route = trust.route(peer, label(streamId, '传输流')).key;
+      const itemId = label(id, '材料编号');
+      return db.read(() => {
+        const item = getId(db, route, itemId);
+        demand(item && item.total !== null, 'bundle_absent', '未找到本发送站的分段整件', 404);
+        return { bundle: describeBundle(db, item), rejections: listRejections(db, route, itemId) };
+      });
+    },
+    verifyPieceReceipt(proof) {
+      return verifyFragmentReceipt(proof, trust.seal);
+    },
+    localBundle(from, streamId, id) {
+      const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
+      const itemId = label(id, '材料编号');
+      return db.read(() => {
+        const item = getId(db, route, itemId);
+        demand(item && item.total !== null, 'bundle_absent', '未找到分段整件', 404);
+        return { bundle: describeBundle(db, item), rejections: listRejections(db, route, itemId) };
+      });
     },
     review(from, streamId, details) {
       return reviewHeld(db, trust, seal(), from, streamId, details, now());

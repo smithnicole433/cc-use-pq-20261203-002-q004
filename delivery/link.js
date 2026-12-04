@@ -70,6 +70,9 @@ export function createLink(raw) {
     },
     receipt(stream, id) {
       return call('GET', `/v1/receipts/${label(stream, '传输流')}/${label(id, '材料编号')}`);
+    },
+    bundle(stream, id) {
+      return call('GET', `/v1/bundles/${label(stream, '传输流')}/${label(id, '材料编号')}`);
     }
   };
 }

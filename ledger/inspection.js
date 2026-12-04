@@ -1,8 +1,10 @@
 import { ZERO } from '../wire/envelope.js';
+import { manifestDigest } from '../wire/assembly.js';
 import { canonical, demand, label, safeNum, sha, shape } from '../wire/value.js';
 import { auditReceiptProjection, dispositionFor, receiptAt, receiptPage, verifyReceipt } from './receipt.js';
 import { authenticateRetained, verifyFreeze } from './provenance.js';
 import { buffered, getAt, getId, pageReleased, stream } from './state.js';
+import { describeBundle } from './bundles.js';
 
 function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
   shape(raw, [], ['after', 'limit']);
@@ -12,8 +14,8 @@ function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
   };
 }
 
-function present(item) {
-  return {
+function present(item, db) {
+  const base = {
     id: item.id,
     sequence: item.sequence,
     digest: item.digest,
@@ -22,8 +24,12 @@ function present(item) {
     firstSeen: item.firstSeen,
     mediaType: item.claims.mediaType,
     handling: item.claims.handling,
-    payloadDigest: item.claims.payloadDigest
+    payloadDigest: item.assemblyDigest ?? item.claims.payloadDigest
   };
+  if (item.total !== null) {
+    return { ...base, bundle: describeBundle(db, item) };
+  }
+  return base;
 }
 
 export function listHolding(db, trust, from, streamId, filters) {
@@ -31,16 +37,17 @@ export function listHolding(db, trust, from, streamId, filters) {
   const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
   return db.read(() => {
     const data = buffered(db, route, after, limit + 1);
-    const items = data.slice(0, limit).map(present);
+    const items = data.slice(0, limit).map(item => present(item, db));
     return { stream: stream(db, route), items, next: data.length > limit ? items.at(-1).sequence : null };
   });
 }
 
 function ownReceipt(receipt, item, receiver) {
   const note = receipt?.statement;
+  const expectedDigest = item.assemblyDigest ?? item.claims.payloadDigest;
   return note && note.receiver === receiver && note.from === item.claims.from && note.stream === item.claims.stream
     && note.id === item.id && note.sequence === item.sequence && note.messageDigest === item.digest
-    && note.payloadDigest === item.claims.payloadDigest;
+    && note.payloadDigest === expectedDigest;
 }
 
 function linked(db, receipt) {
@@ -62,7 +69,7 @@ export function releasedMaterials(db, trust, from, streamId, filters) {
       demand(proof?.statement.kind === 'released' && ownReceipt(proof, item, trust.localStation)
         && verifyReceipt(proof, trust.seal) && linked(db, proof),
       'export_integrity', '导出材料或放行凭据的完整性校验失败', 409);
-      return { ...present(item), content: verified.bytes.toString('base64'), receipt: proof };
+      return { ...present(item, db), content: verified.bytes.toString('base64'), receipt: proof };
     });
     return { items, next: rows.length > limit ? items.at(-1).receipt.index : null };
   });
@@ -108,7 +115,8 @@ export function verifyLedger(db, trust, filters) {
         }
         continue;
       }
-      if (!item || !ownReceipt(proof, item, trust.localStation) || sha(canonical(item.claims)) !== item.digest) {
+      const bindingDigest = item.total !== null ? manifestDigest(item.claims) : sha(canonical(item.claims));
+      if (!item || !ownReceipt(proof, item, trust.localStation) || bindingDigest !== item.digest) {
         add(index, 'material_binding');
         continue;
       }
@@ -118,10 +126,20 @@ export function verifyLedger(db, trust, filters) {
       if (proof.statement.kind === 'released' && item.releasedAtIndex !== index) {
         add(index, 'released_integrity');
       }
-      try {
-        authenticateRetained(db, trust, item);
-      } catch {
-        add(index, 'material_provenance');
+      if (proof.statement.kind === 'released' && item.total !== null) {
+        const view = describeBundle(db, item);
+        if (view.missingPieces.length || view.state !== 'released'
+          || view.receivedPieces.length !== item.total) {
+          add(index, 'assembly_integrity');
+        }
+      }
+      const skipBodyProof = item.total !== null && item.state === 'denied';
+      if (!skipBodyProof) {
+        try {
+          authenticateRetained(db, trust, item);
+        } catch {
+          add(index, 'material_provenance');
+        }
       }
     }
     return { after, through: end, tail: last, issues: report, next: end < last ? end : null };

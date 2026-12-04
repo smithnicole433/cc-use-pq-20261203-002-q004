@@ -9,6 +9,7 @@ const instructions = {
   commands: [
     'serve 配置文件',
     'holdings 配置文件 来源站 传输流 [起始序号] [页大小]',
+    'bundles 配置文件 来源站 传输流 材料编号',
     'review 配置文件 来源站 传输流 处置文件',
     'export 配置文件 来源站 传输流 [起始回执号] [页大小]',
     'audit 配置文件 [起始回执号] [页大小]',
@@ -52,6 +53,9 @@ function runAction(api, action, args) {
   switch (action) {
     case 'holdings':
       return api.holdings(source, route, filters(rest));
+    case 'bundles':
+      demand(rest.length === 1, 'arguments', '需要指定一个材料编号');
+      return api.localBundle(source, route, rest[0]);
     case 'export':
       return api.export(source, route, filters(rest));
     case 'audit-stream':

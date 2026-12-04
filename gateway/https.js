@@ -41,6 +41,9 @@ function send(response, status, raw) {
 }
 
 function receiptStatus(result) {
+  if (result.status) {
+    return result.status;
+  }
   if (result.frozen) {
     return 409;
   }
@@ -62,7 +65,14 @@ export function createTransport(api, credentials, log = () => {}) {
       const pin = requireCertificate(request);
       api.checkPeer(pin);
       if (request.method === 'POST' && request.url === '/v1/frames') {
-        const outcome = api.receive(pin, await readBody(request));
+        const outcome = await readBody(request).then(raw => api.receive(pin, raw));
+        if (outcome.errorCode) {
+          send(response, outcome.status, {
+            error: { code: outcome.errorCode, message: outcome.errorMessage },
+            data: { bundle: outcome.bundle, denial: outcome.denial, pieceReceipt: outcome.pieceReceipt }
+          });
+          return;
+        }
         send(response, receiptStatus(outcome), { data: outcome });
         return;
       }
@@ -70,6 +80,12 @@ export function createTransport(api, credentials, log = () => {}) {
         /^\/v1\/receipts\/([a-z][a-z0-9-]{0,47})\/([a-z][a-z0-9-]{0,47})$/.exec(request.url);
       if (lookup) {
         send(response, 200, { data: api.receipt(pin, lookup[1], lookup[2]) });
+        return;
+      }
+      const bundle = request.method === 'GET' &&
+        /^\/v1\/bundles\/([a-z][a-z0-9-]{0,47})\/([a-z][a-z0-9-]{0,47})$/.exec(request.url);
+      if (bundle) {
+        send(response, 200, { data: api.bundleStatus(pin, bundle[1], bundle[2]) });
         return;
       }
       throw new Refusal('route_not_found', 404, '通信端点不存在');

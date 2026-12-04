@@ -60,7 +60,7 @@ export function signReceipt(db, seal, item, kind, at, detail) {
     id: item.id,
     sequence: item.sequence,
     messageDigest: item.digest,
-    payloadDigest: item.claims.payloadDigest,
+    payloadDigest: item.assemblyDigest ?? item.claims.payloadDigest,
     kind,
     occurredAt: at,
     detail
@@ -78,6 +78,66 @@ export function signReceipt(db, seal, item, kind, at, detail) {
 
 export function lastFor(db, route, id) {
   return recover(db.one(`SELECT * FROM signed_receipts WHERE route=? AND id=? ORDER BY idx DESC LIMIT 1`, route, id));
+}
+
+function fragmentBinding(receipt) {
+  return Buffer.from(canonical({
+    sealId: receipt.sealId,
+    route: receipt.route,
+    id: receipt.id,
+    piece: receipt.piece,
+    statement: receipt.statement
+  }));
+}
+
+export function signFragmentReceipt(db, seal, fragment, at) {
+  const statement = {
+    receiver: seal.receiver,
+    from: fragment.claims.from,
+    stream: fragment.claims.stream,
+    id: fragment.id,
+    piece: fragment.piece,
+    sequence: fragment.sequence,
+    manifest: fragment.manifest,
+    payloadDigest: fragment.payloadDigest,
+    kind: 'fragment',
+    occurredAt: at
+  };
+  const base = { sealId: seal.id, route: fragment.route, id: fragment.id, piece: fragment.piece, statement };
+  const bytes = fragmentBinding(base);
+  const digest = sha(bytes);
+  const signature = seal.sign(bytes);
+  db.run(`INSERT OR IGNORE INTO fragment_receipts (route,id,piece,at,digest,body_json,signature,seal)
+    VALUES (?,?,?,?,?,?,?,?)`,
+  fragment.route, fragment.id, fragment.piece, at, digest, JSON.stringify(statement), signature, seal.id);
+  return getFragmentReceipt(db, fragment.route, fragment.id, fragment.piece);
+}
+
+export function getFragmentReceipt(db, route, id, piece) {
+  const row = db.one('SELECT * FROM fragment_receipts WHERE route=? AND id=? AND piece=?', route, id, piece);
+  if (!row) {
+    return null;
+  }
+  return {
+    sealId: row.seal,
+    digest: row.digest,
+    signature: row.signature,
+    route: row.route,
+    id: row.id,
+    piece: row.piece,
+    statement: JSON.parse(row.body_json)
+  };
+}
+
+export function verifyFragmentReceipt(receipt, trustSeal) {
+  if (!receipt || receipt.sealId !== trustSeal.id || typeof receipt.signature !== 'string'
+      || typeof receipt.digest !== 'string' || !receipt.statement || receipt.statement.kind !== 'fragment') {
+    return false;
+  }
+  const bound = fragmentBinding(receipt);
+  const signed = Buffer.from(receipt.signature, 'base64');
+  return sha(bound) === receipt.digest && signed.length === 64
+    && signed.toString('base64') === receipt.signature && verify(null, bound, trustSeal.key, signed);
 }
 
 export function dispositionFor(db, route, id) {

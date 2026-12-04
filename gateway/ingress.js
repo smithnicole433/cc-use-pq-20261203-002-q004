@@ -1,7 +1,9 @@
 import { holds, packet } from '../wire/envelope.js';
 import { demand, hashText, instant, label, member, shape, text } from '../wire/value.js';
-import { advance, appendPacket, freeze, getAt, getId, setDisposition, stream } from '../ledger/state.js';
+import { advance, appendPacket, freeze, getAt, getFragment, getId, setDisposition, stream } from '../ledger/state.js';
 import { dispositionFor, lastFor, signReceipt } from '../ledger/receipt.js';
+import { describeBundle, receiveAbort, receiveFragment, rejectPieceMedia } from '../ledger/bundles.js';
+import { listFragments } from '../ledger/state.js';
 
 function authenticatedFact(item) {
   return { digest: item.digest, claim: item.claims, signature: item.signature, pin: item.pin };
@@ -28,7 +30,15 @@ export function drain(db, seal, route, at) {
   let current = stream(db, route);
   while (current && !current.frozen) {
     const next = getAt(db, route, current.sequence + 1);
-    if (!next || next.state !== 'buffered') {
+    if (!next) {
+      return;
+    }
+    if (next.state === 'denied') {
+      advance(db, current, next);
+      current = stream(db, route);
+      continue;
+    }
+    if (next.state !== 'buffered') {
       return;
     }
     if (next.prior !== current.digest) {
@@ -37,6 +47,25 @@ export function drain(db, seal, route, at) {
         proposed: authenticatedFact(next)
       });
       return;
+    }
+    if (next.total !== null) {
+      const pieces = listFragments(db, route, next.id).length;
+      if (pieces < next.total) {
+        return;
+      }
+      if (next.holds.includes('local_review') && !next.holds.some(code => code !== 'local_review')) {
+        setDisposition(db, next, 'held');
+        signReceipt(db, seal, next, 'held', at, { reasons: next.holds });
+        return;
+      }
+      release(db, seal, current, next, at, {
+        source: 'assembly',
+        verifiedAt: next.firstSeen,
+        total: next.total,
+        assemblyDigest: next.assemblyDigest
+      });
+      current = stream(db, route);
+      continue;
     }
     if (next.holds.length > 0) {
       setDisposition(db, next, 'held');
@@ -67,11 +96,40 @@ function response(db, route, id, replayed = false) {
   };
 }
 
+function bundleResponse(db, route, id, extra = {}) {
+  const current = stream(db, route);
+  const item = getId(db, route, id);
+  return {
+    bundle: describeBundle(db, item),
+    receipt: dispositionFor(db, route, id),
+    alert: lastFor(db, route, id)?.statement.kind === 'frozen' ? lastFor(db, route, id) : null,
+    watermark: current.sequence,
+    frozen: current.frozen,
+    ...extra
+  };
+}
+
+function bundleConflict(db, seal, route, envelope, pin, at, current) {
+  const item = { ...envelope, route: route.key, id: envelope.claims.id, sequence: envelope.claims.seq, pin };
+  const originals = findConflict(db, envelope, route.key).map(authenticatedFact);
+  const alert = freezeAt(db, seal, item, 'signed_conflict', at, {
+    proposed: authenticatedFact(item),
+    originals
+  });
+  return { receipt: null, alert, watermark: current.sequence, frozen: true, replayed: false };
+}
+
 export function receive(db, trust, seal, pin, body, at) {
   instant(at, '接收时间');
   const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
   const envelope = packet(body);
   const route = trust.authenticate(peer, envelope);
+  if (envelope.mode === 'fragment') {
+    return receiveBundlePiece(db, trust, seal, route, envelope, pin, at);
+  }
+  if (envelope.mode === 'abort') {
+    return receiveBundleAbort(db, trust, seal, route, envelope, pin, at);
+  }
   const reasons = holds(envelope, route);
   demand(!reasons.includes('payload_digest'), 'payload_integrity', '材料正文与其签发摘要不一致', 422);
   const { claims } = envelope;
@@ -104,11 +162,98 @@ export function receive(db, trust, seal, pin, body, at) {
   });
 }
 
+function receiveBundlePiece(db, trust, seal, route, envelope, pin, at) {
+  const reasons = holds(envelope, route);
+  demand(!reasons.includes('payload_digest'), 'payload_integrity', '分段正文与其签发摘要不一致', 422);
+  const { claims } = envelope;
+  return db.write(() => {
+    const current = stream(db, route.key, true);
+    demand(!current.frozen, 'stream_frozen', '该传输流已保全，待安全复核', 409);
+    const bySequence = getAt(db, route.key, claims.seq);
+    if (bySequence && bySequence.id !== claims.id) {
+      return bundleConflict(db, seal, route, envelope, pin, at, current);
+    }
+    const closed = getId(db, route.key, claims.id);
+    if (closed && closed.total !== null && closed.state !== 'buffered') {
+      const replay = receiveFragment(db, seal, route, envelope, pin, at);
+      return bundleResponse(db, route.key, claims.id, {
+        pieceReceipt: replay.pieceReceipt ?? null,
+        denial: replay.denial,
+        replayed: true,
+        status: replay.status,
+        ...(replay.errorCode ? { errorCode: replay.errorCode, errorMessage: replay.errorMessage } : {})
+      });
+    }
+    // 仍在收集阶段时，对已留存的同一分段做幂等重放，豁免安全窗口与新鲜度限制
+    if (closed && getFragment(db, route.key, claims.id, claims.assembly.piece)) {
+      const replay = receiveFragment(db, seal, route, envelope, pin, at);
+      return bundleResponse(db, route.key, claims.id, {
+        pieceReceipt: replay.pieceReceipt ?? null,
+        denial: replay.denial,
+        replayed: true,
+        status: replay.status,
+        ...(replay.errorCode ? { errorCode: replay.errorCode, errorMessage: replay.errorMessage } : {})
+      });
+    }
+    trust.requireFresh(envelope, at);
+    demand(claims.seq > current.sequence && claims.seq <= current.sequence + route.maxAhead,
+      'window_exceeded', '来件序号超出安全暂存窗口', 409);
+    if (reasons.includes('unapproved_media')) {
+      const outcome = rejectPieceMedia(db, seal, route, envelope, pin, at, reasons);
+      drain(db, seal, route.key, at);
+      return bundleResponse(db, route.key, claims.id, {
+        pieceReceipt: null, denial: outcome.denial, status: 415,
+        errorCode: 'piece_media_rejected', errorMessage: '分段媒体类型不被该路由接纳'
+      });
+    }
+    const outcome = receiveFragment(db, seal, route, envelope, pin, at);
+    drain(db, seal, route.key, at);
+    if (outcome.errorCode) {
+      return bundleResponse(db, route.key, claims.id, {
+        pieceReceipt: outcome.pieceReceipt ?? null,
+        denial: outcome.denial,
+        status: outcome.status,
+        errorCode: outcome.errorCode,
+        errorMessage: outcome.errorMessage
+      });
+    }
+    const finalItem = getId(db, route.key, claims.id);
+    const finalStatus = finalItem.state === 'released' ? 200
+      : finalItem.state === 'denied' ? 422 : 202;
+    const refreshed = bundleResponse(db, route.key, claims.id, {
+      pieceReceipt: outcome.pieceReceipt,
+      denial: outcome.denial
+    });
+    refreshed.status = finalStatus;
+    return refreshed;
+  });
+}
+
+function receiveBundleAbort(db, trust, seal, route, envelope, pin, at) {
+  const { claims } = envelope;
+  return db.write(() => {
+    trust.requireFresh(envelope, at);
+    const current = stream(db, route.key, true);
+    demand(!current.frozen, 'stream_frozen', '该传输流已保全，待安全复核', 409);
+    const bySequence = getAt(db, route.key, claims.seq);
+    if (bySequence && bySequence.id !== claims.id) {
+      return bundleConflict(db, seal, route, envelope, pin, at, current);
+    }
+    const outcome = receiveAbort(db, seal, route, envelope, pin, at);
+    drain(db, seal, route.key, at);
+    return bundleResponse(db, route.key, claims.id, { denial: outcome.denial, pieceReceipt: null, status: 200 });
+  });
+}
+
 export function readReceipt(db, trust, pin, streamId, itemId) {
   const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
   const route = trust.route(peer, label(streamId, '传输流')).key;
   return db.read(() => {
     const id = label(itemId, '材料编号');
+    const item = getId(db, route, id);
+    if (item && item.total !== null) {
+      return bundleResponse(db, route, id);
+    }
     const latest = lastFor(db, route, id);
     demand(latest, 'receipt_absent', '未找到本发送站的来件回执', 404);
     return response(db, route, id);
@@ -147,6 +292,8 @@ export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
       advance(db, current, item);
     }
     drain(db, seal, route, at);
-    return { ...response(db, route, id), reviewed };
+    return item.total !== null
+      ? { ...bundleResponse(db, route, id), reviewed }
+      : { ...response(db, route, id), reviewed };
   });
 }

@@ -34,11 +34,15 @@ function unpack(row) {
     pin: row.pin,
     firstSeen: row.first_seen,
     holds: JSON.parse(row.holds_json),
-    releasedAtIndex: row.release_order
+    releasedAtIndex: row.release_order,
+    total: row.total ?? null,
+    assemblyDigest: row.assembly_digest ?? null,
+    manifest: row.manifest ?? null,
+    assembledBody: row.body ?? null
   };
 }
 
-const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order';
+const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order,total,assembly_digest,manifest,body';
 
 export function getAt(db, route, sequence) {
   return unpack(db.one(`SELECT ${fields} FROM packets WHERE route=? AND seq=?`, route, sequence));
@@ -60,6 +64,82 @@ export function appendPacket(db, route, envelope, at, pin, reasons) {
   route, claims.id, claims.seq, envelope.digest, claims.prior, JSON.stringify(claims), envelope.signature,
   pin, at, envelope.bytes, JSON.stringify(reasons));
   return getAt(db, route, claims.seq);
+}
+
+export function appendBundle(db, route, envelope, at, pin) {
+  const { claims } = envelope;
+  const manifest = envelope.manifest;
+  db.run(`INSERT INTO packets (route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,body,holds_json,
+      total,assembly_digest,manifest)
+    VALUES (?,?,?,?,?,'buffered',?,?,?,?,?, '[]',?,?,?)`,
+  route, claims.id, claims.seq, manifest, claims.prior, JSON.stringify(claims), envelope.signature,
+  pin, at, Buffer.alloc(0), claims.assembly.total, claims.assembly.assemblyDigest, manifest);
+  return getId(db, route, claims.id);
+}
+
+function unpackFragment(row) {
+  if (!row) {
+    return null;
+  }
+  return {
+    route: row.route,
+    id: row.id,
+    piece: row.piece,
+    sequence: row.seq,
+    manifest: row.manifest,
+    payloadDigest: row.payload_digest,
+    claims: JSON.parse(row.claim_json),
+    signature: row.signature,
+    pin: row.pin,
+    firstSeen: row.first_seen,
+    bytes: Buffer.from(row.body)
+  };
+}
+
+const fragmentFields = 'route,id,piece,seq,manifest,payload_digest,claim_json,signature,pin,first_seen,body';
+
+export function getFragment(db, route, id, piece) {
+  return unpackFragment(db.one(`SELECT ${fragmentFields} FROM fragments WHERE route=? AND id=? AND piece=?`,
+    route, id, piece));
+}
+
+export function listFragments(db, route, id) {
+  return db.all(`SELECT ${fragmentFields} FROM fragments WHERE route=? AND id=? ORDER BY piece`,
+    route, id).map(unpackFragment);
+}
+
+export function insertFragment(db, route, envelope, at, pin) {
+  const { claims } = envelope;
+  db.run(`INSERT INTO fragments
+    (route,id,piece,seq,manifest,payload_digest,claim_json,signature,pin,first_seen,body)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+  route, claims.id, claims.assembly.piece, claims.seq, envelope.manifest, claims.payloadDigest,
+  JSON.stringify(claims), envelope.signature, pin, at, envelope.bytes);
+  return getFragment(db, route, claims.id, claims.assembly.piece);
+}
+
+export function clearFragments(db, route, id) {
+  db.run('DELETE FROM fragments WHERE route=? AND id=?', route, id);
+}
+
+export function storeAssembled(db, item, body, reasons) {
+  db.run(`UPDATE packets SET body=?, holds_json=? WHERE route=? AND id=?`,
+    body, JSON.stringify(reasons), item.route, item.id);
+}
+
+export function addRejection(db, route, id, code, at, evidence, receiptIndex = null) {
+  db.run(`INSERT OR IGNORE INTO rejections (route,id,code,at,evidence_json,receipt_idx)
+    VALUES (?,?,?,?,?,?)`, route, id, code, at, JSON.stringify(evidence), receiptIndex);
+}
+
+export function listRejections(db, route, id) {
+  return db.all('SELECT code,at,evidence_json,receipt_idx FROM rejections WHERE route=? AND id=? ORDER BY rowid',
+    route, id).map(row => ({
+      code: row.code,
+      at: row.at,
+      receiptIndex: row.receipt_idx,
+      evidence: JSON.parse(row.evidence_json)
+    }));
 }
 
 export function setDisposition(db, item, state, ordering = null) {

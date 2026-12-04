@@ -1,10 +1,10 @@
 import { createPublicKey } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createLink } from '../delivery/link.js';
 import { openSender } from '../delivery/sender.js';
 import { MAX_PAYLOAD_BYTES } from '../wire/envelope.js';
-import { demand, label, parseJson, shape } from '../wire/value.js';
+import { demand, label, parseJson, safeNum, shape } from '../wire/value.js';
 
 async function bounded(file, limit) {
   const status = await stat(file);
@@ -14,10 +14,13 @@ async function bounded(file, limit) {
   return bytes;
 }
 
+const SINGLE_COMMANDS = ['stage', 'send', 'receipt'];
+const BUNDLE_COMMANDS = ['stage-bundle', 'send-piece', 'piece-receipt', 'bundle', 'abort-bundle'];
+
 async function main() {
   const [command, config, stream, id, ...extras] = process.argv.slice(2);
-  demand(['stage', 'send', 'receipt'].includes(command) && config && stream && id,
-    'sender_usage', '用法为 node bin/sender.js stage|send|receipt 配置文件 传输流 材料编号 [媒体类型 处置标记 文件]');
+  demand([...SINGLE_COMMANDS, ...BUNDLE_COMMANDS].includes(command) && config && stream && id,
+    'sender_usage', '用法见 node bin/sender.js --help');
   const settings = parseJson(await bounded(config, 32_768));
   shape(settings, ['identity', 'database', 'signKey', 'receiverSeal', 'tls'],
     ['port', 'serverPin', 'servername']);
@@ -39,16 +42,69 @@ async function main() {
       console.log(JSON.stringify(sender.stage(stream, { id, mediaType, handling }, bytes), null, 2));
       return;
     }
+    if (command === 'stage-bundle') {
+      demand(extras.length >= 3 && extras.length <= 4, 'sender_usage',
+        '分段签发用法：媒体类型 处置标记 文件 [每段字节]');
+      const [mediaType, handling, input, pieceSize] = extras;
+      const pieceBytes = pieceSize === undefined ? MAX_PAYLOAD_BYTES : safeNum(Number(pieceSize), '每段字节', 1);
+      const bytes = await bounded(input, 64 * MAX_PAYLOAD_BYTES);
+      const stagedBundle = sender.stageBundle(stream, { id, mediaType, handling }, bytes, pieceBytes);
+      console.log(JSON.stringify(stagedBundle, null, 2));
+      return;
+    }
+    if (command === 'bundle') {
+      demand(extras.length === 0, 'sender_usage', '整件查询无额外参数');
+      const link = await createTlsLink(settings, file);
+      const result = await link.bundle(stream, id);
+      demand(!result.error && result.data?.bundle, result.error?.code ?? 'bundle_missing',
+        result.error?.message ?? '网关未返回整件状态', result.status);
+      const local = sender.bundle(stream, id);
+      console.log(JSON.stringify({ local, remote: result.data }, null, 2));
+      return;
+    }
+    if (command === 'abort-bundle') {
+      demand(extras.length === 0, 'sender_usage', '结束传输无额外参数');
+      const link = await createTlsLink(settings, file);
+      const result = await link.transmit(sender.abort(stream, id));
+      demand(!result.error && (result.data?.receipt || result.data?.alert),
+        result.error?.code ?? 'receipt_missing', result.error?.message ?? '网关未返回可验证凭据',
+        result.status);
+      const recorded = sender.observeBundle(stream, id, result.data.alert ?? result.data.receipt);
+      console.log(JSON.stringify(recorded, null, 2));
+      return;
+    }
+    if (command === 'send-piece' || command === 'piece-receipt') {
+      demand(extras.length === 1, 'sender_usage', '需要指定份号');
+      const piece = safeNum(Number(extras[0]), '份号', 1);
+      const link = await createTlsLink(settings, file);
+      if (command === 'send-piece') {
+        const result = await link.transmit(sender.piece(stream, id, piece));
+        if (result.error) {
+          if (result.data?.pieceReceipt) {
+            sender.observePiece(stream, id, piece, result.data.pieceReceipt);
+          }
+          demand(false, result.error.code, result.error.message, result.status);
+        }
+        demand(result.data?.pieceReceipt, 'piece_receipt_missing', '网关未返回分段回执', result.status);
+        let local = sender.observePiece(stream, id, piece, result.data.pieceReceipt);
+        if (result.data.denial) {
+          local = sender.observeBundle(stream, id, result.data.denial);
+        } else if (result.data.receipt) {
+          local = sender.observeBundle(stream, id, result.data.receipt);
+        }
+        console.log(JSON.stringify({ local, remote: result.data }, null, 2));
+        return;
+      }
+      const result = await link.bundle(stream, id);
+      demand(!result.error, result.error?.code, result.error?.message, result.status);
+      console.log(JSON.stringify({ local: sender.bundle(stream, id), remote: result.data }, null, 2));
+      return;
+    }
+
     demand(extras.length === 0, 'sender_usage', '发件与查回执无额外参数');
-    const link = createLink({
-      port: settings.port,
-      serverPin: settings.serverPin,
-      servername: settings.servername,
-      key: await bounded(file(settings.tls.key), 16_384),
-      cert: await bounded(file(settings.tls.cert), 65_536),
-      ca: await bounded(file(settings.tls.ca), 65_536)
-    });
-    const result = command === 'send' ? await link.transmit(sender.pending(stream, id)) : await link.receipt(stream, id);
+    const link = await createTlsLink(settings, file);
+    const result = command === 'send' ? await link.transmit(sender.pending(stream, id))
+      : await link.receipt(stream, id);
     demand(!result.error && (result.data?.receipt || result.data?.alert),
       result.error?.code ?? 'receipt_missing', result.error?.message ?? '网关未返回可验证凭据', result.status);
     const note = result.data.alert ?? result.data.receipt;
@@ -59,7 +115,20 @@ async function main() {
   }
 }
 
+async function createTlsLink(settings, file) {
+  const read = pathname => bounded(pathname, 65_536);
+  return createLink({
+    port: settings.port,
+    serverPin: settings.serverPin,
+    servername: settings.servername,
+    key: await read(file(settings.tls.key)),
+    cert: await read(file(settings.tls.cert)),
+    ca: await read(file(settings.tls.ca))
+  });
+}
+
 main().catch(error => {
-  console.error(JSON.stringify({ error: { code: error.code ?? 'sender_failure', message: error.message } }));
+  console.error(JSON.stringify({ error: { code: error.code ?? 'sender_failure', message: error.message,
+    status: error.status } }));
   process.exitCode = 1;
 });

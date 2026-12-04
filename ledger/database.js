@@ -30,6 +30,9 @@ CREATE TABLE packets (
   body BLOB NOT NULL,
   holds_json TEXT NOT NULL,
   release_order INTEGER,
+  total INTEGER,
+  assembly_digest TEXT,
+  manifest TEXT,
   PRIMARY KEY (route, seq),
   UNIQUE (route, id),
   UNIQUE (release_order)
@@ -50,7 +53,86 @@ CREATE TABLE signed_receipts (
   seal TEXT NOT NULL
 ) STRICT;
 CREATE INDEX receipts_by_packet ON signed_receipts(route, id, idx);
+
+CREATE TABLE fragments (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  piece INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  manifest TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  claim_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  pin TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  body BLOB NOT NULL,
+  PRIMARY KEY (route, id, piece)
+) STRICT;
+CREATE INDEX fragments_by_bundle ON fragments(route, id, piece);
+
+CREATE TABLE fragment_receipts (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  piece INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  body_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seal TEXT NOT NULL,
+  PRIMARY KEY (route, id, piece)
+) STRICT;
+
+CREATE TABLE rejections (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  at TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  receipt_idx INTEGER,
+  PRIMARY KEY (route, id, code)
+) STRICT;
 `;
+
+const MIGRATIONS = [
+  `ALTER TABLE packets ADD COLUMN total INTEGER`,
+  `ALTER TABLE packets ADD COLUMN assembly_digest TEXT`,
+  `ALTER TABLE packets ADD COLUMN manifest TEXT`,
+  `CREATE TABLE fragments (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  piece INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  manifest TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  claim_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  pin TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  body BLOB NOT NULL,
+  PRIMARY KEY (route, id, piece)
+) STRICT`,
+  `CREATE INDEX fragments_by_bundle ON fragments(route, id, piece)`,
+  `CREATE TABLE fragment_receipts (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  piece INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  body_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seal TEXT NOT NULL,
+  PRIMARY KEY (route, id, piece)
+) STRICT`,
+  `CREATE TABLE rejections (
+  route TEXT NOT NULL,
+  id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  at TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  receipt_idx INTEGER,
+  PRIMARY KEY (route, id, code)
+) STRICT`
+];
 
 export function connect(file, fingerprint) {
   const sqlite = new DatabaseSync(file);
@@ -58,11 +140,16 @@ export function connect(file, fingerprint) {
     sqlite.exec('PRAGMA busy_timeout=4000; PRAGMA foreign_keys=ON;');
     sqlite.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sqlite.prepare('PRAGMA user_version').get().user_version;
-    demand(version === 0 || version === 1, 'unsupported_store', '不支持的传输库版本', 500);
+    demand(version === 0 || version === 1 || version === 2, 'unsupported_store', '不支持的传输库版本', 500);
     if (version === 0) {
       sqlite.exec(SCHEMA);
       sqlite.prepare('INSERT INTO bindings(id,fingerprint) VALUES(1,?)').run(fingerprint);
-      sqlite.exec('PRAGMA user_version=1');
+      sqlite.exec('PRAGMA user_version=2');
+    } else if (version === 1) {
+      for (const migration of MIGRATIONS) {
+        sqlite.exec(migration);
+      }
+      sqlite.exec('PRAGMA user_version=2');
     }
     const binding = sqlite.prepare('SELECT fingerprint FROM bindings WHERE id=1').get();
     demand(binding?.fingerprint === fingerprint, 'trust_binding_changed',
